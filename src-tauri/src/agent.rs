@@ -3,7 +3,7 @@
 // Opens its own SQLite connection to the same tildone.db the frontend uses;
 // after every write it emits `agent-db-changed` so the UI reloads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +50,38 @@ fn parse_owner(owner: &str) -> Result<String, String> {
     } else {
         Err(format!("owner must be \"human\" or \"agent\", not \"{owner}\"."))
     }
+}
+
+/// Minimum Jaccard token-set similarity between a new task's title and an
+/// in-progress card's title (same project, different MCP client) before
+/// `create_task` attaches a non-blocking duplicate warning (TIL-77).
+const DUPLICATE_TITLE_THRESHOLD: f64 = 0.6;
+
+/// Normalise a task title to a lowercase, punctuation-stripped set of word
+/// tokens for deterministic duplicate-title matching.
+fn title_tokens(title: &str) -> HashSet<String> {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Jaccard similarity (`|A ∩ B| / |A ∪ B|`) over pre-tokenised titles.
+fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.intersection(b).count();
+    let union = a.len() + b.len() - intersection;
+    intersection as f64 / union as f64
+}
+
+/// Jaccard token-set similarity between two raw titles (`0.0..=1.0`).
+#[cfg(test)]
+fn title_similarity(a: &str, b: &str) -> f64 {
+    token_jaccard(&title_tokens(a), &title_tokens(b))
 }
 
 /// Whether an agent's complete / blocked / needs-review write raises a native
@@ -3537,6 +3569,93 @@ impl TildoneAgent {
         self.create_row(p, "task", agent, |_, _| Ok(()))
     }
 
+    /// Look for an existing in-progress card in the same project whose title
+    /// closely matches `title` and that was created or claimed by a different
+    /// MCP client (TIL-77). Never blocks creation; returns a warning string for
+    /// the `create_task` receipt when a likely duplicate is already in progress.
+    fn duplicate_in_progress_warning(
+        conn: &Connection,
+        project_id: Option<i64>,
+        title: &str,
+        caller: Option<&str>,
+    ) -> Result<Option<String>, rusqlite::Error> {
+        let Some(caller) = caller.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let new_tokens = title_tokens(title);
+        if new_tokens.is_empty() {
+            return Ok(None);
+        }
+
+        // Checked before the new task row is inserted so it can never match itself.
+        // `other_client` prefers an active claim by a different MCP client, falling
+        // back to the agent that created or moved the card into In Progress.
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.ref, t.title,
+                    (SELECT name FROM (
+                        SELECT c.agent_name AS name, 0 AS prio, c.claimed_at AS at
+                        FROM agent_claims c
+                        WHERE c.task_id = t.id
+                          AND c.agent_name IS NOT NULL
+                          AND TRIM(c.agent_name) != ''
+                          AND LOWER(TRIM(c.agent_name)) != LOWER(?2)
+                        UNION ALL
+                        SELECT a.actor_name AS name, 1 AS prio, a.created_at AS at
+                        FROM task_activity a
+                        WHERE a.task_id = t.id
+                          AND a.actor_kind = 'agent'
+                          AND a.actor_name IS NOT NULL
+                          AND TRIM(a.actor_name) != ''
+                          AND a.label IN ('Task created', 'Status changed to In Progress')
+                          AND LOWER(TRIM(a.actor_name)) != LOWER(?2)
+                    ) ORDER BY prio, at DESC LIMIT 1) AS other_client
+             FROM tasks t
+             WHERE t.deleted_at IS NULL
+               AND t.kind = 'task'
+               AND t.status = 'doing'
+               AND t.project_id IS ?1
+             ORDER BY t.id",
+        )?;
+
+        let rows = stmt.query_map(rusqlite::params![project_id, caller], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+
+        let mut best: Option<(f64, i64, String, String, String)> = None;
+        for row in rows {
+            let (id, task_ref, existing_title, Some(other_client)) = row? else {
+                continue;
+            };
+            let existing_tokens = title_tokens(&existing_title);
+            let score = token_jaccard(&new_tokens, &existing_tokens);
+            if score < DUPLICATE_TITLE_THRESHOLD {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                // Highest similarity wins; ties keep the earlier card (lower id).
+                Some((best_score, best_id, ..)) => {
+                    score > *best_score || (score == *best_score && id < *best_id)
+                }
+            };
+            if replace {
+                let ref_label = task_ref.unwrap_or_else(|| format!("#{id}"));
+                best = Some((score, id, ref_label, existing_title, other_client));
+            }
+        }
+
+        Ok(best.map(|(_, _, ref_label, existing_title, other_client)| {
+            format!(
+                "Possible duplicate of in-progress card {ref_label} (\"{existing_title}\", by {other_client})."
+            )
+        }))
+    }
+
     /// The one creation path for a `tasks` row of either kind: validation, ref,
     /// position, tags, claim and the created activity, in one transaction. `extra`
     /// runs inside it once the row exists — create_observation adds its card there.
@@ -3611,6 +3730,12 @@ impl TildoneAgent {
                 },
             },
         };
+        let duplicate_warning = if kind == "task" {
+            Self::duplicate_in_progress_warning(&conn, project_id, &title, agent)
+                .map_err(db_err)?
+        } else {
+            None
+        };
         let position = Self::group_slot(&conn, project_id, &status).map_err(db_err)?;
         let completed_at: Option<String> = (status == "done").then(now_iso);
         // Mint the frozen ref from the task's project code; the counter is scoped to
@@ -3662,7 +3787,10 @@ impl TildoneAgent {
         }
         let label = if kind == "observe" { "Observe card created" } else { "Task created" };
         Self::record_activity(&conn, id, label, agent);
-        let ack = Self::task_ack(&conn, id).map_err(db_err)?;
+        let mut ack = Self::task_ack(&conn, id).map_err(db_err)?;
+        if let Some(warning) = duplicate_warning {
+            ack["warning"] = json!(warning);
+        }
         tx.commit().map_err(db_err)?;
         drop(conn);
         // Bind-on-claim (session-first intake): the create-and-claim in one
@@ -12731,6 +12859,374 @@ mod tests {
         let (is_err, v) = extract(&test_agent().get_settings().unwrap());
         assert!(is_err);
         assert!(v.as_str().unwrap().contains("needs the running app"), "{v}");
+    }
+
+    // ---- TIL-77: duplicate task title warning at write time ----
+
+    fn create_in_project(
+        agent: &TildoneAgent,
+        title: &str,
+        project: &str,
+        status: Option<&str>,
+        client: Option<&str>,
+    ) -> (bool, Value) {
+        extract(
+            &agent
+                .create_task_as(
+                    CreateTaskParams {
+                        title: title.into(),
+                        project: Some(project.into()),
+                        notes: None,
+                        due_date: None,
+                        priority: None,
+                        tags: None,
+                        goal: None,
+                        status: status.map(Into::into),
+                        owner: None,
+                        from_task: None,
+                        session_id: None,
+                        cwd: None,
+                        branch: None,
+                    },
+                    client,
+                )
+                .unwrap(),
+        )
+    }
+
+    fn task_exists(db: &Db, id: i64) -> bool {
+        db.lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", [id], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+            == 1
+    }
+
+    #[test]
+    fn title_similarity_strips_case_and_punctuation() {
+        assert_eq!(
+            title_similarity("Fix: OAuth-token refresh!", "fix oauth token refresh"),
+            1.0
+        );
+        assert!(
+            title_similarity("Fix the OAuth token refresh", "Fix OAuth token refresh")
+                >= DUPLICATE_TITLE_THRESHOLD
+        );
+        assert!(
+            title_similarity("Fix OAuth token refresh", "Add dark mode toggle")
+                < DUPLICATE_TITLE_THRESHOLD
+        );
+        assert_eq!(title_similarity("---", "---"), 0.0);
+    }
+
+    #[test]
+    fn duplicate_title_from_different_client_warns_and_still_creates() {
+        let (agent, db) = test_agent_with_db();
+        let (is_err, _) = extract(
+            &agent
+                .create_project(Parameters(CreateProjectParams {
+                    name: "Alpha".into(),
+                    color: None,
+                }))
+                .unwrap(),
+        );
+        assert!(!is_err);
+
+        // First client creates an in-progress card.
+        let (is_err, first) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            Some("doing"),
+            Some("claude-code"),
+        );
+        assert!(!is_err, "{first}");
+        assert!(first.get("warning").is_none(), "first card has no match: {first}");
+        let first_id = first["id"].as_i64().unwrap();
+        let first_ref = first["ref"].as_str().unwrap();
+
+        // A different MCP client creating the same title gets a warning naming
+        // the existing card's ref and title, and the new task is still created.
+        let (is_err, dup) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{dup}");
+        let dup_id = dup["id"].as_i64().unwrap();
+        assert_ne!(dup_id, first_id);
+        assert!(task_exists(&db, dup_id), "duplicate task must still be created");
+        let warning = dup["warning"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected duplicate warning in receipt: {dup}"));
+        assert!(
+            warning.contains(first_ref) && warning.contains("Fix OAuth token refresh"),
+            "warning must name matching ref and title: {warning}"
+        );
+
+        // Close match after lowercasing + stripping punctuation also warns and creates.
+        let (is_err, close) = create_in_project(
+            &agent,
+            "fix: the oauth-token refresh!",
+            "Alpha",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{close}");
+        let close_id = close["id"].as_i64().unwrap();
+        assert!(task_exists(&db, close_id));
+        let close_warn = close["warning"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected close-match warning in receipt: {close}"));
+        assert!(
+            close_warn.contains(first_ref) && close_warn.contains("Fix OAuth token refresh"),
+            "{close_warn}"
+        );
+
+        // A user-created card claimed by another MCP client also warns.
+        let project_id: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT id FROM projects WHERE name = 'Alpha'", [], |r| r.get(0))
+            .unwrap();
+        let claimed_id: i64 = {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tasks (project_id, title, status, position, created_at, number, ref, owner, kind)
+                 VALUES (?1, 'Migrate billing webhook', 'todo', 0, ?2, 99, 'ALP-99', 'agent', 'task')",
+                rusqlite::params![project_id, now_iso()],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let (is_err, claim_ack) = extract(
+            &agent
+                .update_task_as(
+                    UpdateTaskParams {
+                        id: claimed_id.into(),
+                        title: None,
+                        notes: None,
+                        status: Some("doing".into()),
+                        priority: None,
+                        due_date: None,
+                        project: None,
+                        tags: None,
+                        goal: None,
+                        owner: None,
+                        session_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into()),
+                        cwd: None,
+                        branch: None,
+                    },
+                    Some("claude-code"),
+                )
+                .unwrap(),
+        );
+        assert!(!is_err, "{claim_ack}");
+
+        let (is_err, dup_claimed) = create_in_project(
+            &agent,
+            "Migrate billing webhook",
+            "Alpha",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{dup_claimed}");
+        assert!(task_exists(&db, dup_claimed["id"].as_i64().unwrap()));
+        let claimed_warn = dup_claimed["warning"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected warning for claimed card: {dup_claimed}"));
+        assert!(
+            claimed_warn.contains("ALP-99") && claimed_warn.contains("Migrate billing webhook"),
+            "{claimed_warn}"
+        );
+    }
+
+    #[test]
+    fn duplicate_title_from_same_client_does_not_warn() {
+        let (agent, db) = test_agent_with_db();
+        let (is_err, _) = extract(
+            &agent
+                .create_project(Parameters(CreateProjectParams {
+                    name: "Alpha".into(),
+                    color: None,
+                }))
+                .unwrap(),
+        );
+        assert!(!is_err);
+
+        let (is_err, first) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            Some("doing"),
+            Some("claude-code"),
+        );
+        assert!(!is_err, "{first}");
+
+        let (is_err, second) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            None,
+            Some("claude-code"),
+        );
+        assert!(!is_err, "{second}");
+        let second_id = second["id"].as_i64().unwrap();
+        assert_ne!(second_id, first["id"].as_i64().unwrap());
+        assert!(task_exists(&db, second_id));
+        assert!(
+            second.get("warning").is_none(),
+            "same client must not warn: {second}"
+        );
+    }
+
+    #[test]
+    fn duplicate_title_against_done_card_does_not_warn() {
+        let (agent, db) = test_agent_with_db();
+        let (is_err, _) = extract(
+            &agent
+                .create_project(Parameters(CreateProjectParams {
+                    name: "Alpha".into(),
+                    color: None,
+                }))
+                .unwrap(),
+        );
+        assert!(!is_err);
+
+        let (is_err, first) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            Some("doing"),
+            Some("claude-code"),
+        );
+        assert!(!is_err, "{first}");
+        let first_id = first["id"].as_i64().unwrap();
+
+        let (is_err, done) = extract(
+            &agent
+                .complete_task_as(TaskIdParams { id: first_id.into() }, Some("claude-code"))
+                .unwrap(),
+        );
+        assert!(!is_err, "{done}");
+
+        let (is_err, second) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{second}");
+        assert!(task_exists(&db, second["id"].as_i64().unwrap()));
+        assert!(
+            second.get("warning").is_none(),
+            "done card must not warn: {second}"
+        );
+    }
+
+    #[test]
+    fn unrelated_title_from_different_client_does_not_warn() {
+        let (agent, db) = test_agent_with_db();
+        let (is_err, _) = extract(
+            &agent
+                .create_project(Parameters(CreateProjectParams {
+                    name: "Alpha".into(),
+                    color: None,
+                }))
+                .unwrap(),
+        );
+        assert!(!is_err);
+
+        let (is_err, first) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            Some("doing"),
+            Some("claude-code"),
+        );
+        assert!(!is_err, "{first}");
+
+        let (is_err, other) = create_in_project(
+            &agent,
+            "Add dark mode toggle",
+            "Alpha",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{other}");
+        assert!(task_exists(&db, other["id"].as_i64().unwrap()));
+        assert!(
+            other.get("warning").is_none(),
+            "unrelated title must not warn: {other}"
+        );
+    }
+
+    #[test]
+    fn duplicate_title_in_other_project_or_todo_does_not_warn() {
+        let (agent, db) = test_agent_with_db();
+        for name in ["Alpha", "Beta"] {
+            let (is_err, _) = extract(
+                &agent
+                    .create_project(Parameters(CreateProjectParams {
+                        name: name.into(),
+                        color: None,
+                    }))
+                    .unwrap(),
+            );
+            assert!(!is_err);
+        }
+
+        let (is_err, _) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Alpha",
+            Some("doing"),
+            Some("claude-code"),
+        );
+        assert!(!is_err);
+        let (is_err, _) = create_in_project(
+            &agent,
+            "Ship billing export",
+            "Alpha",
+            Some("todo"),
+            Some("claude-code"),
+        );
+        assert!(!is_err);
+
+        // Same title in a different project does not warn.
+        let (is_err, other_proj) = create_in_project(
+            &agent,
+            "Fix OAuth token refresh",
+            "Beta",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{other_proj}");
+        assert!(task_exists(&db, other_proj["id"].as_i64().unwrap()));
+        assert!(
+            other_proj.get("warning").is_none(),
+            "different project must not warn: {other_proj}"
+        );
+
+        // Same title against a todo (not in-progress) card does not warn.
+        let (is_err, against_todo) = create_in_project(
+            &agent,
+            "Ship billing export",
+            "Alpha",
+            None,
+            Some("codex"),
+        );
+        assert!(!is_err, "{against_todo}");
+        assert!(task_exists(&db, against_todo["id"].as_i64().unwrap()));
+        assert!(
+            against_todo.get("warning").is_none(),
+            "todo card must not warn: {against_todo}"
+        );
     }
 }
 
